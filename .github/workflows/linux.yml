@@ -8,7 +8,8 @@ name: Linux
 
 on:
   push:
-    branches: ["main", "linux-build"]
+    # Not on main until the first release: add "main" to the branches then.
+    branches: ["linux-build"]
     tags: ["v*"]
   workflow_dispatch:
 
