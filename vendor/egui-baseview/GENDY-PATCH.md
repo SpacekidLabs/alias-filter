@@ -14,3 +14,7 @@ egui's zoom factor (`Context::set_zoom_factor`) is honoured: the screen rect, po
 DATAMOS adds one more change: drag and drop. baseview's `DragEntered` / `DragMoved` / `DragDropped` mouse events (which upstream ignored) become egui's `hovered_files` and `dropped_files`, and a drag carrying files is accepted as a copy, so a sample can be dropped on the editor.
 
 Windows keyboard focus: the window takes focus only while a text field is being edited and hands it back to the host window afterwards (`src/windows_focus.rs`), so the DAW keeps the spacebar and the computer keyboard. Upstream's `windows_keyboard_workaround` grabbed focus after every click.
+
+# Still-window patch (ALIAS FILTER)
+
+`on_frame` keeps the shapes it last drew. When a new frame has the same shapes, size, zoom and background and no texture changes, it is not tessellated or painted again, so a window where nothing moves costs almost no GPU time. It is still painted twice a second, in case the host opened the window unmapped or lost its contents.

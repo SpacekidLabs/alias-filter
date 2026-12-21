@@ -111,6 +111,8 @@ where
     bg_color: Rgba,
     close_requested: bool,
     repaint_after: Option<Instant>,
+    /// What the last drawn frame showed, how, and when (still-window patch).
+    drawn: Option<(Vec<egui::epaint::ClippedShape>, PhySize, f32, Rgba, Instant)>,
     #[cfg(target_os = "windows")]
     was_typing: bool,
 }
@@ -221,6 +223,7 @@ where
             bg_color,
             close_requested,
             repaint_after: Some(start_time),
+            drawn: None,
             #[cfg(target_os = "windows")]
             was_typing: false,
         }
@@ -456,15 +459,31 @@ where
         };
 
         if do_repaint_now {
-            self.renderer.render(
-                #[cfg(feature = "opengl")]
-                window,
-                self.bg_color,
-                self.physical_size,
-                self.pixels_per_point * zoom,
-                &mut self.egui_ctx,
-                &mut full_output,
-            );
+            // Still-window patch: a frame that shows just what the last one did is not
+            // tessellated or sent to the GPU again. Twice a second it is drawn anyway, because
+            // a host may open the window unmapped or lose what was in it.
+            let scale = self.pixels_per_point * zoom;
+            let same = full_output.textures_delta.is_empty()
+                && self.drawn.as_ref().is_some_and(|(shapes, size, at_scale, bg, when)| {
+                    size.width == self.physical_size.width
+                        && size.height == self.physical_size.height
+                        && *at_scale == scale
+                        && *bg == self.bg_color
+                        && now.duration_since(*when) < std::time::Duration::from_millis(500)
+                        && *shapes == full_output.shapes
+                });
+            if !same {
+                self.drawn = Some((full_output.shapes.clone(), self.physical_size, scale, self.bg_color, now));
+                self.renderer.render(
+                    #[cfg(feature = "opengl")]
+                    window,
+                    self.bg_color,
+                    self.physical_size,
+                    scale,
+                    &mut self.egui_ctx,
+                    &mut full_output,
+                );
+            }
 
             self.repaint_after = None;
         } else if let Some(repaint_after) = now.checked_add(viewport_output.repaint_delay) {

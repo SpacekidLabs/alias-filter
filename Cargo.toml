@@ -31,7 +31,9 @@ serde = { version = "1", features = ["derive"] }
 clap-wrapper = { version = "=0.3.1", default-features = false, features = ["auv2"] }
 
 [profile.release]
-lto = false
+# As ALIAS.
+lto = "fat"
+codegen-units = 1
 strip = "symbols"
 
 [profile.dev]

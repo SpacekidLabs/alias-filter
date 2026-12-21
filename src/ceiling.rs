@@ -122,77 +122,158 @@ impl Tables {
     }
 }
 
-/// Topology-preserving state variable filter: stays stable while its frequency moves.
-#[derive(Clone, Copy, Default)]
-struct Svf {
-    a: f32,
-    b: f32,
-}
-impl Svf {
-    /// (low, band, high) with `g` = tan(π f / sr), `k` = 1 / Q.
-    #[inline]
-    fn run(&mut self, x: f32, g: f32, k: f32) -> (f32, f32, f32) {
-        let hp = (x - (g + k) * self.a - self.b) / (1. + g * (g + k));
-        let bp = g * hp + self.a;
-        let lp = g * bp + self.b;
-        self.a = g * hp + bp;
-        self.b = g * bp + lp;
-        (lp, bp, hp)
-    }
-}
+/// One lane each: left and right, high-pass then low-pass, so all four run at once.
+type Four = [f32; 4];
 
 /// 1/Q of the four sections of an 8th-order Butterworth.
 const BUTTER8: [f32; 4] = [1.961_570_6, 1.662_939_2, 1.111_140_5, 0.390_180_64];
 
-/// Splits a sound into two copies 90° apart (two chains of allpasses, Olli Niemitalo's
-/// coefficients), so it can be flipped in frequency without a mirror tone.
+/// The floor's two filters for both sides: topology-preserving state variable sections, which stay
+/// stable while their frequency moves.
+#[derive(Clone, Copy, Default)]
+struct Split {
+    a: [Four; 4],
+    b: [Four; 4],
+}
+impl Split {
+    /// (highs, lows) of both sides.
+    #[inline]
+    fn run(&mut self, x: [f32; 2], c: &SplitSet) -> ([f32; 2], [f32; 2]) {
+        let mut v = [x[0], x[1], x[0], x[1]];
+        for s in 0..4 {
+            let (a, b) = (&mut self.a[s], &mut self.b[s]);
+            let mut hp = [0f32; 4];
+            let mut lp = [0f32; 4];
+            for i in 0..4 {
+                hp[i] = (v[i] - c.gk[s][i] * a[i] - b[i]) / c.div[s][i];
+                let bp = c.g[i] * hp[i] + a[i];
+                lp[i] = c.g[i] * bp + b[i];
+                a[i] = c.g[i] * hp[i] + bp;
+                b[i] = c.g[i] * bp + lp[i];
+            }
+            v = [hp[0], hp[1], lp[2], lp[3]];
+        }
+        ([v[0], v[1]], [v[2], v[3]])
+    }
+    fn is_still(&self) -> bool {
+        self.a.iter().chain(&self.b).flatten().all(|v| *v == 0.)
+    }
+}
+
+/// `Split`'s numbers for one floor per side: tan(π f / sr) and what follows from it.
+#[derive(Clone, Copy, Default)]
+struct SplitSet {
+    g: Four,
+    gk: [Four; 4],
+    div: [Four; 4],
+}
+impl SplitSet {
+    fn new(g: [f32; 2]) -> Self {
+        let g = [g[0], g[1], g[0], g[1]];
+        Self { g, gk: BUTTER8.map(|k| g.map(|g| g + k)), div: BUTTER8.map(|k| g.map(|g| 1. + g * (g + k))) }
+    }
+}
+
+/// Splits both sides into two copies 90° apart (two chains of allpasses, Olli Niemitalo's
+/// coefficients), so they can be flipped in frequency without a mirror tone.
 #[derive(Clone, Copy, Default)]
 struct Quadrature {
-    /// Per chain and section: x and y, one and two samples ago.
-    z: [[[f64; 4]; 4]; 2],
-    late: f64,
+    /// Per section: x and y, one and two samples ago; lanes are chain 1 left, right, chain 2.
+    z: [[[f64; 4]; 4]; 4],
+    late: [f64; 2],
 }
 const QUAD: [[f64; 4]; 2] = [
     [0.692_387_8, 0.936_065_432_295_9, 0.988_229_522_686, 0.998_748_845_273_7],
     [0.402_192_116_242_6, 0.856_171_088_242, 0.972_290_954_565_1, 0.995_288_479_127_8],
 ];
 impl Quadrature {
-    fn run(&mut self, x: f32) -> (f32, f32) {
-        let mut out = [x as f64; 2];
-        for (c, v) in out.iter_mut().enumerate() {
-            for (z, a) in self.z[c].iter_mut().zip(QUAD[c]) {
-                let y = a * a * (*v + z[3]) - z[1];
-                *z = [*v, z[0], y, z[2]];
-                *v = y;
+    #[inline]
+    fn run(&mut self, x: [f32; 2]) -> ([f32; 2], [f32; 2]) {
+        let mut v = [x[0] as f64, x[1] as f64, x[0] as f64, x[1] as f64];
+        for (s, z) in self.z.iter_mut().enumerate() {
+            let (p, q) = (QUAD[0][s] * QUAD[0][s], QUAD[1][s] * QUAD[1][s]);
+            let k = [p, p, q, q];
+            let mut y = [0f64; 4];
+            for i in 0..4 {
+                y[i] = k[i] * (v[i] + z[3][i]) - z[1][i];
             }
+            *z = [v, z[0], y, z[2]];
+            v = y;
         }
-        let i = self.late;
-        self.late = out[0];
-        (i as f32, out[1] as f32)
+        let late = std::mem::replace(&mut self.late, [v[0], v[1]]);
+        (late.map(|v| v as f32), [v[2] as f32, v[3] as f32])
+    }
+    fn is_still(&self) -> bool {
+        self.late == [0.; 2] && self.z.iter().flatten().flatten().all(|v| *v == 0.)
     }
 }
 
+/// The resonance's band-pass, the same kind of section.
+#[derive(Clone, Copy, Default)]
+struct Ring {
+    a: f32,
+    b: f32,
+    env: f32,
+}
+
 struct Side {
+    /// Input and virtual samples are kept twice, one buffer length apart, so any stretch of them
+    /// can be read in one piece.
     input: Vec<f32>,
     /// The virtual clock at each past input sample.
     clock: Vec<f64>,
     now: f64,
     /// The virtual samples, by number (at most one per real sample, so the same length does).
     points: Vec<f32>,
-    // Floor
-    hp: [Svf; 4],
-    lp: [Svf; 4],
-    quad: Quadrature,
+    /// How many silent input samples in a row, and the last virtual sample that was not silent.
+    quiet: usize,
+    loud: i64,
     turn: f32,
-    // Resonance
-    ring: Svf,
-    env: f32,
+    ring: Ring,
 }
 
 impl Side {
     fn new(len: usize) -> Self {
-        Self { input: vec![0.; len], clock: vec![0.; len], now: 0., points: vec![0.; len], hp: Default::default(), lp: Default::default(), quad: Default::default(), turn: 0., ring: Svf::default(), env: 0. }
+        Self { input: vec![0.; 2 * len], clock: vec![0.; len], now: 0., points: vec![0.; 2 * len], quiet: usize::MAX, loud: i64::MIN, turn: 0., ring: Ring::default() }
     }
+    fn reset(&mut self) {
+        self.input.fill(0.);
+        self.clock.fill(0.);
+        self.points.fill(0.);
+        (self.now, self.turn, self.ring) = (0., 0., Ring::default());
+        (self.quiet, self.loud) = (usize::MAX, i64::MIN);
+    }
+}
+
+/// Taps for one read of the input, for the fraction they were made for.
+struct ReadTaps {
+    frac: f32,
+    taps: [f32; 2 * READ],
+}
+
+/// Most virtual samples in one rebuild (HALF each side, and the middle), rounded up.
+const SPAN: usize = 28;
+/// The rebuild kernel at one moment of the virtual clock.
+struct Kernel {
+    at: f64,
+    half: f64,
+    lo: i64,
+    n: usize,
+    sinc: [f32; SPAN],
+    window: [f32; SPAN],
+}
+
+/// What follows from the controls, worked out again only when they move.
+#[derive(Clone, Copy, Default)]
+struct Setting {
+    ceiling: [f32; 2],
+    /// Virtual samples per real sample.
+    step: [f64; 2],
+    split: SplitSet,
+    turn: [f32; 2],
+    ring_g: [f32; 2],
+    ring_div: [f32; 2],
+    ring_k: f32,
 }
 
 pub struct Engine {
@@ -202,6 +283,14 @@ pub struct Engine {
     pos: usize,
     t: Tables,
     sides: [Side; 2],
+    split: Split,
+    quad: Quadrature,
+    /// The floor's filters have rung out.
+    still: bool,
+    set: Setting,
+    set_for: Option<(Controls, usize)>,
+    taps: ReadTaps,
+    kernel: Kernel,
     /// How far the floor has faded in (0..1).
     floor: f32,
     fade: f32,
@@ -221,6 +310,13 @@ impl Engine {
             pos: 0,
             t: Tables::new(),
             sides: [Side::new(len), Side::new(len)],
+            split: Split::default(),
+            quad: Quadrature::default(),
+            still: true,
+            set: Setting::default(),
+            set_for: None,
+            taps: ReadTaps { frac: f32::NAN, taps: [0.; 2 * READ] },
+            kernel: Kernel { at: f64::NAN, half: 0., lo: 0, n: 0, sinc: [0.; SPAN], window: [0.; SPAN] },
             floor: 0.,
             fade: 1. / (0.02 * sr),
             env_fall: (-1. / (0.1 * sr)).exp(),
@@ -234,8 +330,10 @@ impl Engine {
     }
 
     pub fn reset(&mut self) {
-        let len = self.mask + 1;
-        self.sides = [Side::new(len), Side::new(len)];
+        self.sides.iter_mut().for_each(Side::reset);
+        self.split = Split::default();
+        self.quad = Quadrature::default();
+        self.still = true;
         self.pos = 0;
         self.peak = 0.;
     }
@@ -243,32 +341,64 @@ impl Engine {
     /// Start with the switches where the controls say, no fade.
     pub fn settle(&mut self, c: &Controls) {
         self.floor = if c.floor { 1. } else { 0. };
+        self.set_for = None;
     }
 
     /// The input as it was `latency` samples ago, in time with the output.
+    #[inline]
     pub fn dry(&self, side: usize) -> f32 {
         self.sides[side].input[self.pos.wrapping_sub(1).wrapping_sub(self.latency) & self.mask]
     }
 
+    fn follow(&mut self, c: &Controls, channels: usize) {
+        let (sr, stereo) = (self.sr, channels == 2);
+        let both = |f: &dyn Fn(usize) -> f32| {
+            let l = f(0);
+            [l, if stereo && c.wide != 0. { f(1) } else { l }]
+        };
+        let ceiling = both(&|i| c.ceiling_of(i, stereo, sr));
+        let s = &mut self.set;
+        s.ceiling = ceiling;
+        s.step = ceiling.map(|v| (2. * v / sr) as f64);
+        if c.floor || self.floor > 0. {
+            let down = (-c.floor_oct.max(1.)).exp2();
+            let floor = ceiling.map(|v| (v * down).max(15.));
+            s.split = SplitSet::new(both(&|i| (PI * floor[i] / sr).tan()));
+            s.turn = floor.map(|v| 2. * v / sr);
+        }
+        if c.reso > 0. {
+            // 60 % is the ear test's GLOW: Q 9, gain 1.5.
+            let k = 1. / (4. + 8.333 * c.reso);
+            s.ring_k = k;
+            s.ring_g = both(&|i| (PI * (ceiling[i] * 0.94) / sr).tan());
+            s.ring_div = s.ring_g.map(|g| 1. + g * (g + k));
+        }
+        self.set_for = Some((*c, channels));
+    }
+
+    #[inline]
     pub fn process(&mut self, x: [f32; 2], channels: usize, c: &Controls) -> [f32; 2] {
-        let stereo = channels == 2;
+        let sides = channels.min(2);
         let target = if c.floor { 1. } else { 0. };
         self.floor += (target - self.floor).clamp(-self.fade, self.fade);
+        if self.set_for != Some((*c, channels)) {
+            self.follow(c, channels);
+        }
         let mut y = [0f32; 2];
-        for i in 0..channels.min(2) {
-            let ceiling = c.ceiling_of(i, stereo, self.sr);
-            let x = if x[i].is_finite() { x[i] } else { 0. };
-            y[i] = self.fold_side(i, x, ceiling);
-            if self.floor > 0. {
-                y[i] = self.floor_side(i, y[i], (ceiling * (-c.floor_oct.max(1.)).exp2()).max(15.));
-            }
-            if c.reso > 0. {
-                y[i] += self.ring_side(i, y[i], ceiling, c.reso);
+        for i in 0..sides {
+            y[i] = self.fold_side(i, if x[i].is_finite() { x[i] } else { 0. });
+        }
+        if self.floor > 0. {
+            self.bounce_lows(&mut y, sides);
+        }
+        if c.reso > 0. {
+            for (i, y) in y.iter_mut().enumerate().take(sides) {
+                *y += self.ring_side(i, *y, c.reso);
             }
         }
         self.pos = (self.pos + 1) & self.mask;
-        for i in 0..channels.min(2) {
-            y[i] = self.dry(i) * (1. - c.mix) + y[i] * c.mix;
+        for (i, y) in y.iter_mut().enumerate().take(sides) {
+            *y = self.dry(i) * (1. - c.mix) + *y * c.mix;
         }
         if channels == 1 {
             y[1] = y[0];
@@ -282,88 +412,177 @@ impl Engine {
         y
     }
 
-    fn fold_side(&mut self, i: usize, x: f32, ceiling: f32) -> f32 {
+    #[inline]
+    fn fold_side(&mut self, i: usize, x: f32) -> f32 {
         let (mask, pos, latency) = (self.mask, self.pos, self.latency);
         let s = &mut self.sides[i];
         s.input[pos] = x;
+        s.input[pos + mask + 1] = x;
+        s.quiet = if x == 0. { s.quiet.saturating_add(1) } else { 0 };
 
         // Turn the virtual clock; when it passes a whole number, take a sample there. This runs
         // READ samples behind the input, so there is input on both sides of the reading point.
-        let step = (2. * ceiling / self.sr) as f64;
+        let step = self.set.step[i];
         let before = s.now;
         s.now += step;
         s.clock[pos] = s.now;
         let n = s.now.floor();
         if n > before.floor() {
-            // The point lies between (pos − READ − 1) and (pos − READ), `frac` of the way.
-            let frac = ((n - before) / step).clamp(0., 1.) as f32 * STEPS as f32;
-            let k = (frac as usize).min(STEPS - 1);
-            let f = frac - k as f32;
-            let (a, b) = (&self.t.read[k], &self.t.read[k + 1]);
-            let first = pos.wrapping_sub(2 * READ);
             let mut v = 0f32;
-            for j in 0..2 * READ {
-                v += s.input[first.wrapping_add(j) & mask] * (a[j] + f * (b[j] - a[j]));
+            // The read ends just before this sample, so one more than its length must be silent.
+            if s.quiet <= 2 * READ {
+                // The point lies between (pos − READ − 1) and (pos − READ), `frac` of the way.
+                let frac = ((n - before) / step).clamp(0., 1.) as f32 * STEPS as f32;
+                self.taps.aim(frac, &self.t);
+                let first = pos.wrapping_sub(2 * READ) & mask;
+                let from: &[f32; 2 * READ] = s.input[first..first + 2 * READ].try_into().unwrap();
+                let mut part = [0f32; 2 * READ];
+                for j in 0..2 * READ {
+                    part[j] = from[j] * self.taps.taps[j];
+                }
+                // Added in order, not in lanes: that keeps every bit of the sound.
+                for p in part {
+                    v += p;
+                }
             }
-            s.points[n as i64 as usize & mask] = v;
+            let k = n as i64 as usize & mask;
+            s.points[k] = v;
+            s.points[k + mask + 1] = v;
+            if v != 0. {
+                s.loud = n as i64;
+            }
         }
 
         // Rebuild at the output's moment.
         let at = s.clock[pos.wrapping_sub(latency - READ) & mask];
         let half = (s.now - at).min(HALF);
-        if half <= 0. {
+        if half <= 0. || (at - half).ceil() as i64 > s.loud {
             return 0.;
         }
-        let lo = (at - half).ceil() as i64;
-        let hi = (at + half).floor() as i64;
-        let scale = WINDOW as f32 / (half * half) as f32;
-        let sin = (PI as f64 * (at - at.floor())).sin() as f32;
-        // sin(π(at − n)) only changes sign from one n to the next.
-        let mut sign = if (at.floor() as i64 - lo) & 1 == 0 { sin } else { -sin };
+        let k = &mut self.kernel;
+        // Without Wide the right side stands where the left one did.
+        if k.at != at || k.half != half {
+            k.aim(at, half, &self.t);
+        }
+        let first = k.lo as usize & mask;
+        let from: &[f32; SPAN] = s.points[first..first + SPAN].try_into().unwrap();
+        let n = k.n.min(SPAN);
+        let mut part = [0f32; SPAN];
+        for (((p, x), s), w) in part.chunks_exact_mut(4).zip(from.chunks_exact(4)).zip(k.sinc.chunks_exact(4)).zip(k.window.chunks_exact(4)).take(n.div_ceil(4)) {
+            for j in 0..4 {
+                p[j] = x[j] * s[j] * w[j];
+            }
+        }
         let mut y = 0f32;
-        for n in lo..=hi {
-            let d = (at - n as f64) as f32;
-            let u = (d * d * scale).min(WINDOW as f32);
-            let k = u as usize;
-            let w = self.t.window[k] + (u - k as f32) * (self.t.window[k + 1] - self.t.window[k]);
-            let sinc = if d.abs() < 1e-4 { 1. } else { sign / (PI * d) };
-            y += s.points[n as usize & mask] * sinc * w;
-            sign = -sign;
+        for p in &part[..n] {
+            y += p;
         }
         y
     }
 
     /// Lows under the floor bounce up: f becomes 2·floor − f.
-    fn floor_side(&mut self, i: usize, x: f32, floor: f32) -> f32 {
-        let s = &mut self.sides[i];
-        let g = (PI * floor / self.sr).tan();
-        let (mut hi, mut lo) = (x, x);
-        for (k, q) in BUTTER8.into_iter().enumerate() {
-            hi = s.hp[k].run(hi, g, q).2;
-            lo = s.lp[k].run(lo, g, q).0;
+    #[inline]
+    fn bounce_lows(&mut self, y: &mut [f32; 2], sides: usize) {
+        let mut turn = [0f32; 2];
+        for i in 0..sides {
+            let s = &mut self.sides[i];
+            s.turn = (s.turn + self.set.turn[i]).fract();
+            turn[i] = s.turn;
         }
-        s.turn = (s.turn + 2. * floor / self.sr).fract();
-        let (a, b) = s.quad.run(lo);
-        let (sin, cos) = (TAU * s.turn).sin_cos();
-        let up = a * cos - b * sin;
-        x + (hi + up - x) * self.floor
+        if *y == [0.; 2] {
+            self.still = self.still || (self.split.is_still() && self.quad.is_still());
+            if self.still {
+                return;
+            }
+        }
+        self.still = false;
+        let (hi, lo) = self.split.run(*y, &self.set.split);
+        let (a, b) = self.quad.run(lo);
+        let l = (TAU * turn[0]).sin_cos();
+        let r = if turn[1] == turn[0] { l } else { (TAU * turn[1]).sin_cos() };
+        for (i, (sin, cos)) in [l, r].into_iter().enumerate().take(sides) {
+            let up = a[i] * cos - b[i] * sin;
+            y[i] += (hi[i] + up - y[i]) * self.floor;
+        }
     }
 
     /// What touches the ceiling rings: a peak just under it, held to the sound's own level.
-    fn ring_side(&mut self, i: usize, x: f32, ceiling: f32, reso: f32) -> f32 {
-        let s = &mut self.sides[i];
+    #[inline]
+    fn ring_side(&mut self, i: usize, x: f32, reso: f32) -> f32 {
+        let s = &mut self.sides[i].ring;
         s.env = x.abs().max(s.env * self.env_fall);
         if s.env < 1e-7 {
-            s.env = 0.;
-            s.ring = Svf::default();
+            *s = Ring::default();
             return 0.;
         }
-        // 60 % is the ear test's GLOW: Q 9, gain 1.5.
-        let k = 1. / (4. + 8.333 * reso);
-        let g = (PI * (ceiling * 0.94) / self.sr).tan();
-        let bp = s.ring.run(x, g, k).1 * k;
+        let (g, k) = (self.set.ring_g[i], self.set.ring_k);
+        let hp = (x - (g + k) * s.a - s.b) / self.set.ring_div[i];
+        let band = g * hp + s.a;
+        let low = g * band + s.b;
+        s.a = g * hp + band;
+        s.b = g * band + low;
+        let bp = band * k;
         let top = 1.6 * s.env;
         2.5 * reso * top * (bp * 3.5 / top).tanh()
+    }
+}
+
+impl ReadTaps {
+    #[inline]
+    fn aim(&mut self, frac: f32, t: &Tables) {
+        if frac == self.frac {
+            return;
+        }
+        self.frac = frac;
+        let k = (frac as usize).min(STEPS - 1);
+        let f = frac - k as f32;
+        let (a, b) = (&t.read[k], &t.read[k + 1]);
+        for j in 0..2 * READ {
+            self.taps[j] = a[j] + f * (b[j] - a[j]);
+        }
+    }
+}
+
+impl Kernel {
+    #[inline]
+    fn aim(&mut self, at: f64, half: f64, t: &Tables) {
+        let floor = at.floor();
+        let lo = (at - half).ceil();
+        (self.at, self.half, self.lo) = (at, half, lo as i64);
+        self.n = ((at + half).floor() as i64 - self.lo + 1).max(0) as usize;
+        let scale = WINDOW as f32 / (half * half) as f32;
+        let sin = (PI as f64 * (at - floor)).sin() as f32;
+        // sin(π(at − n)) only changes sign from one n to the next.
+        let sign = if (floor as i64 - self.lo) & 1 == 0 { sin } else { -sin };
+        let signs = [sign, -sign, sign, -sign];
+        let n = self.n.min(SPAN);
+        let mut d = [0f32; SPAN];
+        for (q, (d, sinc)) in d.chunks_exact_mut(4).zip(self.sinc.chunks_exact_mut(4)).take(n.div_ceil(4)).enumerate() {
+            let from = lo + (4 * q) as f64;
+            for j in 0..4 {
+                d[j] = (at - (from + j as f64)) as f32;
+                sinc[j] = signs[j] / (PI * d[j]);
+            }
+            for j in 0..4 {
+                if d[j].abs() < 1e-4 {
+                    sinc[j] = 1.;
+                }
+            }
+        }
+        for (d, w) in d.chunks_exact(4).zip(self.window.chunks_exact_mut(4)).take(n.div_ceil(4)) {
+            let (mut u, mut k) = ([0f32; 4], [0i32; 4]);
+            for j in 0..4 {
+                u[j] = (d[j] * d[j] * scale).min(WINDOW as f32);
+                k[j] = u[j] as i32;
+            }
+            let two = k.map(|k| {
+                let k = (k as usize).min(WINDOW);
+                [t.window[k], t.window[k + 1]]
+            });
+            for j in 0..4 {
+                w[j] = two[j][0] + (u[j] - k[j] as f32) * (two[j][1] - two[j][0]);
+            }
+        }
     }
 }
 
@@ -471,6 +690,20 @@ mod tests {
         e.process([f32::NAN, f32::INFINITY], 2, &Controls::default());
         for _ in 0..2_000 {
             assert!(e.process([0.1; 2], 2, &Controls::default()).iter().all(|v| v.is_finite()));
+        }
+    }
+
+    #[test]
+    fn sharing_work_between_the_sides_changes_nothing() {
+        // Stereo without Wide reuses the left side's kernel; mono works each side out alone.
+        let c = Controls { reso: 0.6, floor: true, ..Default::default() };
+        let mut r = crate::dsp::Rng::new(3);
+        let (mut both, mut l, mut rr) = (Engine::new(SR), Engine::new(SR), Engine::new(SR));
+        for i in 0..96_000 {
+            // With gaps, so the silence shortcuts run too.
+            let x = if (i / 7_000) % 3 == 1 { [0.; 2] } else { [r.bipolar() * 0.1, r.bipolar() * 0.1] };
+            let y = both.process(x, 2, &c);
+            assert_eq!(y, [l.process([x[0]; 2], 1, &c)[0], rr.process([x[1]; 2], 1, &c)[0]], "sample {i}");
         }
     }
 

@@ -147,6 +147,11 @@ impl Default for AliasFilter {
 }
 
 impl AliasFilter {
+    /// Whether a knob is still on its way to where it was put.
+    fn moving(&self) -> bool {
+        let p = &self.params;
+        [&p.ceiling, &p.reso, &p.wide, &p.mix, &p.floor_oct].iter().any(|p| p.smoothed.is_smoothing())
+    }
     fn controls(&self) -> Controls {
         let p = &self.params;
         Controls {
@@ -205,8 +210,16 @@ impl Plugin for AliasFilter {
         let n = self.channels;
         let bypass = if self.params.bypass.value() { 1. } else { 0. };
         let mut w = self.shared.written.load(Relaxed);
+        // Knobs that stand still are read once per block.
+        let mut moving = self.moving();
+        let mut c = self.controls();
+        let mut first = true;
         for mut frame in buffer.iter_samples() {
-            let c = self.controls();
+            if moving && !first {
+                c = self.controls();
+                moving = self.moving();
+            }
+            first = false;
             let mut x = [0f32; 2];
             for (i, s) in frame.iter_mut().enumerate().take(2) {
                 x[i] = *s;

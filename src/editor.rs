@@ -63,15 +63,21 @@ struct View {
     loaded: Option<Preset>,
     /// Bar heights 0..1: straight, bounced, and what was taken from elsewhere.
     bars: [[f32; 3]; BANDS],
+    /// When the bars last moved.
+    ticked: Option<Instant>,
     read_at: u64,
     moved: Instant,
     re: Vec<f32>,
     im: Vec<f32>,
+    /// The Hann window, worked out once.
+    hann: Vec<f32>,
+    /// The SpaceKidLabs mark's points.
+    mark: Vec<Vec2>,
 }
 
 impl View {
     fn new(library: Library) -> Self {
-        Self { library, popup: Popup::None, loaded: None, bars: [[0.; 3]; BANDS], read_at: 0, moved: Instant::now(), re: vec![0.; FFT], im: vec![0.; FFT] }
+        Self { library, popup: Popup::None, loaded: None, bars: [[0.; 3]; BANDS], ticked: None, read_at: 0, moved: Instant::now(), re: vec![0.; FFT], im: vec![0.; FFT], hann: (0..FFT).map(|i| 0.5 - 0.5 * (2. * PI * i as f32 / FFT as f32).cos()).collect(), mark: mark() }
     }
 }
 
@@ -265,17 +271,23 @@ fn analyse(view: &mut View, shared: &Shared, c: &Controls) {
         let sr = f32::from_bits(shared.sample_rate.load(Relaxed));
         let start = written as usize + SCOPE - FFT;
         for i in 0..FFT {
-            let w = 0.5 - 0.5 * (2. * PI * i as f32 / FFT as f32).cos();
-            view.re[i] = f32::from_bits(shared.input[(start + i) % SCOPE].load(Relaxed)) * w;
+            view.re[i] = f32::from_bits(shared.input[(start + i) % SCOPE].load(Relaxed)) * view.hann[i];
             view.im[i] = 0.;
         }
         fft(&mut view.re, &mut view.im);
         let stereo = shared.stereo.load(Relaxed);
         let bin = sr / FFT as f32;
-        let floor = |ceiling: f32| c.floor.then(|| ceiling * (-c.floor_oct).exp2());
+        let level = (4. / FFT as f32).powi(2);
+        // Each side's ceiling, floor, and the peak Reso puts just under the ceiling.
+        let sides = [0, 1].map(|side| {
+            let ceiling = c.ceiling_of(side, stereo, sr);
+            (ceiling, c.floor.then(|| ceiling * (-c.floor_oct).exp2()), ceiling * 0.94)
+        });
+        // Without Wide both sides are the same: work out one, count it whole.
+        let (sides, share) = if sides[0] == sides[1] { (&sides[..1], 1.) } else { (&sides[..], 0.5) };
         for k in 1..FFT / 2 {
             // A sine of level 1 comes out as 1 (Hann: half, times N/2; spread over 1.5 bins).
-            let power = (view.re[k].powi(2) + view.im[k].powi(2)) * (4. / FFT as f32).powi(2) / 1.5;
+            let power = (view.re[k].powi(2) + view.im[k].powi(2)) * level / 1.5;
             if power < 1e-10 {
                 continue;
             }
@@ -284,13 +296,10 @@ fn analyse(view: &mut View, shared: &Shared, c: &Controls) {
             for j in 0..parts {
                 let f = (k as f32 - 0.5 + (j as f32 + 0.5) / parts as f32) * bin;
                 let mut bounced = false;
-                for side in 0..2 {
-                    let ceiling = c.ceiling_of(side, stereo, sr);
-                    let (to, n) = fold(f, ceiling, floor(ceiling));
-                    // Reso's peak just under the ceiling.
-                    let e = ceiling * 0.94;
+                for &(ceiling, floor, e) in sides {
+                    let (to, n) = fold(f, ceiling, floor);
                     let peak = 1. + 4. * c.reso / (1. + ((to / e - e / to) * (4. + 8.3 * c.reso)).powi(2));
-                    put(&mut bands, (n > 0) as usize, to, power * peak * peak * 0.5 / parts as f32);
+                    put(&mut bands, (n > 0) as usize, to, power * peak * peak * share / parts as f32);
                     bounced |= n > 0;
                 }
                 if bounced {
@@ -302,7 +311,7 @@ fn analyse(view: &mut View, shared: &Shared, c: &Controls) {
     for (now, new) in view.bars.iter_mut().zip(bands) {
         for (v, p) in now.iter_mut().zip(new) {
             let h = ((10. * (p + 1e-12).log10() + RANGE) / RANGE).clamp(0., 1.);
-            *v = if h > *v { *v + (h - *v) * 0.6 } else { (*v * 0.86).max(h) };
+            *v = if h > *v { *v + (h - *v) * 0.84 } else { (*v * 0.74).max(h) };
             if *v < 0.01 {
                 *v = 0.;
             }
@@ -319,7 +328,11 @@ fn screen(ui: &mut Ui, o: Pos2, setter: &ParamSetter, p: &AliasFilterParams, sha
         floor: p.floor.value(),
         floor_oct: p.floor_oct.value(),
     };
-    analyse(view, shared, &c);
+    // The bars move about 33 times a second. In between nothing is drawn, unless a control moves.
+    if view.ticked.is_none_or(|t| t.elapsed() >= Duration::from_millis(25)) {
+        view.ticked = Some(Instant::now());
+        analyse(view, shared, &c);
+    }
     let r = Rect::from_min_size(o + vec2(SX, SY), vec2(SW, SH));
     let (x0, span, base) = (r.left() + 14., SW - 28., r.bottom() - 14.);
     let x = |f: f32| x0 + along(f) * span;
@@ -452,16 +465,19 @@ fn title(ui: &Ui, at: Pos2, color: Color32) {
     ui.painter().galley(at - vec2(0., g.size().y / 2.), g, color);
 }
 
+fn mark() -> Vec<Vec2> {
+    (0..=240)
+        .map(|i| {
+            let t = 2. * PI * i as f32 / 240.;
+            vec2(431. + 13. * (3. * t).cos(), 29. + 13. * (2. * t).sin())
+        })
+        .collect()
+}
+
 fn header(ui: &mut Ui, o: Pos2, setter: &ParamSetter, p: &AliasFilterParams, view: &mut View) {
     title(ui, o + vec2(18., 31.), BLUE);
     title(ui, o + vec2(16., 29.5), RED);
-    let mark: Vec<Pos2> = (0..=240)
-        .map(|i| {
-            let t = 2. * PI * i as f32 / 240.;
-            o + vec2(431. + 13. * (3. * t).cos(), 29. + 13. * (2. * t).sin())
-        })
-        .collect();
-    ui.painter().add(Shape::line(mark, Stroke::new(1.3, DARK)));
+    ui.painter().add(Shape::line(view.mark.iter().map(|v| o + *v).collect(), Stroke::new(1.3, DARK)));
 
     let name = p.preset.read().map(|n| n.clone()).unwrap_or_default();
     let clean = name.trim_end_matches('*').to_string();
