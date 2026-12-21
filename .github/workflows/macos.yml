@@ -1,0 +1,28 @@
+name: macOS
+
+# Runs the tests on a Mac, including the vendored egui-baseview's own tests: the macOS mouse
+# patches live there (a click must reach the editor exactly once, in Live and in Cubase).
+
+on:
+  push:
+    branches: ["main"]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: macos-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  macos:
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test the plugin
+        run: cargo test --locked
+      - name: Test the egui-baseview patches (mouse + keyboard)
+        run: cargo test --locked -p egui-baseview
+      - name: Test the nih_plug_egui patch (one-click edits held open for the host)
+        run: cargo test --locked -p nih_plug_egui
