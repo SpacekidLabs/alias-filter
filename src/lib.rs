@@ -246,13 +246,13 @@ impl Plugin for AliasFilter {
             }
             self.shared.input[w as usize % SCOPE].store((0.5 * (x[0] + x[1])).to_bits(), Relaxed);
             w += 1;
-            let wet = self.engine.process(x, n, &c);
-            // Output sets the processed sound's level; bypass fades over 20 ms to the dry sound, in
+            let wet = self.engine.process_at(x, n, &c, gain);
+            // Output (inside the engine, before its safety limit) sets the processed sound's level; bypass fades over 20 ms to the dry sound, in
             // time with the wet one, at its own level.
             self.bypassed += (bypass - self.bypassed).clamp(-self.fade, self.fade);
             let b = self.bypassed;
             for (i, s) in frame.iter_mut().enumerate().take(2) {
-                *s = wet[i] * gain * (1. - b) + self.engine.dry(i.min(n - 1)) * b;
+                *s = wet[i] * (1. - b) + self.engine.dry(i.min(n - 1)) * b;
             }
         }
         self.shared.written.store(w, Relaxed);

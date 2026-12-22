@@ -25,7 +25,7 @@ const STEPS: usize = 512;
 const WINDOW: usize = 1024;
 /// Ear test: WIDE split the sides ±0.16 octaves; that is 30 % here.
 const WIDE_OCT: f32 = 0.16 / 0.3;
-/// The output never goes over 0 dBFS (as PHASER): the ring can get loud.
+/// The output never goes over 0 dBFS (as PHASER), Output gain included: the ring can get loud.
 pub const LIMIT: f32 = 1.;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -378,6 +378,12 @@ impl Engine {
 
     #[inline]
     pub fn process(&mut self, x: [f32; 2], channels: usize, c: &Controls) -> [f32; 2] {
+        self.process_at(x, channels, c, 1.)
+    }
+
+    /// As `process`, with the Output gain applied before the safety limit, so turning Output up
+    /// never takes the sound over 0 dBFS. A gain of 1 is bit for bit `process`.
+    pub fn process_at(&mut self, x: [f32; 2], channels: usize, c: &Controls, gain: f32) -> [f32; 2] {
         let sides = channels.min(2);
         let target = if c.floor { 1. } else { 0. };
         self.floor += (target - self.floor).clamp(-self.fade, self.fade);
@@ -402,6 +408,9 @@ impl Engine {
         }
         if channels == 1 {
             y[1] = y[0];
+        }
+        if gain != 1. {
+            y = y.map(|v| v * gain);
         }
         let p = y[0].abs().max(y[1].abs());
         self.peak = if p > self.peak { p } else { self.peak * self.a_limit };
@@ -686,6 +695,17 @@ mod tests {
             assert!(last.iter().all(|v| v.is_finite() && v.abs() <= LIMIT));
         }
         assert!(last != [0.; 2]);
+        // Output turned all the way up still stays under 0 dBFS, and a gain of 1 is plain `process`.
+        let (mut a, mut b, mut plain) = (Engine::new(48_000.), Engine::new(48_000.), Engine::new(48_000.));
+        let c = Controls { reso: 0.6, ..Controls::default() };
+        let mut loudest = 0f32;
+        for i in 0..96_000 {
+            let x = 0.9 * (i as f32 * 3_100. / 48_000. * std::f32::consts::TAU).sin();
+            let y = a.process_at([x; 2], 2, &c, 3.98);
+            loudest = loudest.max(y[0].abs().max(y[1].abs()));
+            assert_eq!(b.process_at([x; 2], 2, &c, 1.), plain.process([x; 2], 2, &c), "sample {i}");
+        }
+        assert!(loudest <= LIMIT && loudest > 0.9, "{loudest}");
         // A bad sample from the host does not stick.
         e.process([f32::NAN, f32::INFINITY], 2, &Controls::default());
         for _ in 0..2_000 {
