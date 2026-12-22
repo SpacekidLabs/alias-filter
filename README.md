@@ -30,7 +30,7 @@ for the menu, which also saves your own. Drag the corner to resize.
 
 The delay is fixed at 10.7 ms (512 samples at 48 kHz) and reported to the host. Below a ceiling of
 about 200 Hz the edge gets softer, because fewer samples of the slow virtual rate fit in it.
-The output never goes over 0 dBFS. Silence in, silence out.
+A safety limit keeps the folded sound under 0 dBFS; Output comes after it. Silence in, silence out.
 
 ## Build
 
