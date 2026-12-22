@@ -3,8 +3,10 @@
 //!
 //! The screen is the incoming sound's spectrum, folded the way the engine folds it: red stayed
 //! where it was, blue bounced, pale shows where the bounced part came from. Drag the ceiling, and
-//! with FLOOR on, the red floor line. Under it: Ceiling, Reso, Wide, Mix, Floor. Header: the
-//! preset (its menu also saves) and the SpaceKidLabs mark. No tooltips, as in ALIAS.
+//! with FLOOR on, the red floor line. Under it: Ceiling, Reso, Wide, Mix, Output, Floor.
+//! Header (mockups round 2, slim header): the title, a hairline and the SpaceKidLabs logo as in
+//! the sister plugins, BYPASS, then the preset (its menu also saves). Bypassed, everything under
+//! the header steps back. No tooltips, as in ALIAS.
 //!
 //! Laid out at 460 × 316 points and zoomed to the window.
 
@@ -29,7 +31,6 @@ const MAX_WIDTH: f32 = 1380.;
 const PAPER: Color32 = Color32::from_rgb(243, 236, 220);
 const BLUE: Color32 = Color32::from_rgb(31, 58, 168);
 const RED: Color32 = Color32::from_rgb(255, 74, 61);
-const DARK: Color32 = Color32::from_rgb(52, 30, 78);
 const PINK: Color32 = Color32::from_rgb(244, 220, 204);
 const GREY: Color32 = Color32::from_rgb(228, 224, 216);
 const HOVER: Color32 = Color32::from_rgb(214, 214, 222);
@@ -38,11 +39,20 @@ const BOTH: Color32 = Color32::from_rgb(31, 17, 40);
 /// Blue at 16 % on the grey, for where the sound came from.
 const PALE: Color32 = Color32::from_rgb(196, 197, 208);
 
+// The header.
+const HEAD: f32 = 44.;
+const BYPASS_X: f32 = 226.;
+const BYPASS_W: f32 = 58.;
+const PRESET_X: f32 = 292.;
+const PRESET_W: f32 = 152.;
+const BAR_Y: f32 = 10.;
+const BAR_H: f32 = 24.;
+
 // The screen.
 const SX: f32 = 16.;
-const SY: f32 = 56.;
+const SY: f32 = HEAD;
 const SW: f32 = 428.;
-const SH: f32 = 138.;
+const SH: f32 = 150.;
 const LO: f32 = 50.;
 const HI: f32 = 20_000.;
 const BANDS: usize = 48;
@@ -71,13 +81,11 @@ struct View {
     im: Vec<f32>,
     /// The Hann window, worked out once.
     hann: Vec<f32>,
-    /// The SpaceKidLabs mark's points.
-    mark: Vec<Vec2>,
 }
 
 impl View {
     fn new(library: Library) -> Self {
-        Self { library, popup: Popup::None, loaded: None, bars: [[0.; 3]; BANDS], ticked: None, read_at: 0, moved: Instant::now(), re: vec![0.; FFT], im: vec![0.; FFT], hann: (0..FFT).map(|i| 0.5 - 0.5 * (2. * PI * i as f32 / FFT as f32).cos()).collect(), mark: mark() }
+        Self { library, popup: Popup::None, loaded: None, bars: [[0.; 3]; BANDS], ticked: None, read_at: 0, moved: Instant::now(), re: vec![0.; FFT], im: vec![0.; FFT], hann: (0..FFT).map(|i| 0.5 - 0.5 * (2. * PI * i as f32 / FFT as f32).cos()).collect() }
     }
 }
 
@@ -119,6 +127,10 @@ fn window_contents(ctx: &Context, setter: &ParamSetter, p: &AliasFilterParams, s
         let o = ui.max_rect().min;
         screen(ui, o, setter, p, shared, view);
         controls(ui, o, setter, p);
+        if p.bypass.value() {
+            // Bypassed: everything under the header steps back.
+            ui.painter().rect_filled(Rect::from_min_size(o + vec2(0., HEAD), vec2(LAYOUT_W, LAYOUT_H - HEAD)), 0, PAPER.gamma_multiply(0.55));
+        }
         header(ui, o, setter, p, view);
     });
 }
@@ -133,6 +145,9 @@ fn style(ctx: &Context) {
     for fam in [FontFamily::Proportional, FontFamily::Monospace] {
         fonts.families.entry(fam).or_default().insert(0, "grotesk".into());
     }
+    // Space Mono, for the SpaceKidLabs logo only.
+    fonts.font_data.insert("mono".into(), Arc::new(FontData::from_static(include_bytes!("../assets/fonts/space-mono-latin-400-normal.ttf"))));
+    fonts.families.insert(FontFamily::Name("mono".into()), vec!["mono".into()]);
     ctx.set_fonts(fonts);
     let mut style = (*ctx.style()).clone();
     style.visuals = Visuals::light();
@@ -199,7 +214,8 @@ fn turn<P: Param>(ui: &mut Ui, setter: &ParamSetter, p: &P, rect: Rect) -> Respo
 
 /// ALIAS's knob: a red disc printed a little off its blue outline, a blue pointer, name and value.
 fn knob<P: Param>(ui: &mut Ui, setter: &ParamSetter, p: &P, c: Pos2, r: f32, label: &str) {
-    let response = turn(ui, setter, p, Rect::from_min_max(c - vec2(r + 12., r + 4.), c + vec2(r + 12., r + 36.)));
+    let half = (r + 12.).min(30.);
+    let response = turn(ui, setter, p, Rect::from_min_max(c - vec2(half, r + 4.), c + vec2(half, r + 36.)));
     let hot = response.hovered() || response.dragged();
     let a = PI * 0.75 + PI * 1.5 * p.unmodulated_normalized_value();
     let painter = ui.painter();
@@ -214,11 +230,12 @@ fn knob<P: Param>(ui: &mut Ui, setter: &ParamSetter, p: &P, c: Pos2, r: f32, lab
 fn controls(ui: &mut Ui, o: Pos2, setter: &ParamSetter, p: &AliasFilterParams) {
     let at = |x: f32, y: f32| o + vec2(x, y);
     knob(ui, setter, &p.ceiling, at(62., 240.), 30., "CEILING");
-    knob(ui, setter, &p.reso, at(172., 240.), 22., "RESO");
-    knob(ui, setter, &p.wide, at(250., 240.), 22., "WIDE");
-    knob(ui, setter, &p.mix, at(328., 240.), 22., "MIX");
+    knob(ui, setter, &p.reso, at(160., 240.), 20., "RESO");
+    knob(ui, setter, &p.wide, at(222., 240.), 20., "WIDE");
+    knob(ui, setter, &p.mix, at(284., 240.), 20., "MIX");
+    knob(ui, setter, &p.output, at(346., 240.), 20., "OUTPUT");
     let on = p.floor.value();
-    let r = Rect::from_min_size(at(374., 227.), vec2(70., 26.));
+    let r = Rect::from_min_size(at(380., 227.), vec2(64., 26.));
     let resp = ui.interact(r, Id::new("floor"), Sense::click());
     let fill = if on { BLUE } else if resp.hovered() { HOVER } else { GREY };
     ui.painter().rect_filled(r, 13, fill);
@@ -231,8 +248,8 @@ fn controls(ui: &mut Ui, o: Pos2, setter: &ParamSetter, p: &AliasFilterParams) {
     }
     if on {
         // The floor's height; drag it, or the red line.
-        let c = at(409., 266.);
-        let resp = turn(ui, setter, &p.floor_oct, Rect::from_center_size(c, vec2(70., 20.)));
+        let c = at(412., 266.);
+        let resp = turn(ui, setter, &p.floor_oct, Rect::from_center_size(c, vec2(64., 20.)));
         let v = to_hz(p.ceiling.value()) * (-p.floor_oct.value()).exp2();
         ui.painter().text(c, Align2::CENTER_CENTER, hz(v), font(12.), if resp.hovered() || resp.dragged() { RED } else { BLUE });
     }
@@ -457,45 +474,91 @@ fn fft(re: &mut [f32], im: &mut [f32]) {
 
 // ---------------------------------------------------------------- header
 
-/// Tightly set capitals, as the mockup's title.
-fn title(ui: &Ui, at: Pos2, color: Color32) {
+/// Tightly set capitals, as the mockup's title. Returns where it ends.
+fn title(ui: &Ui, at: Pos2, size: f32, color: Color32) -> f32 {
     let mut job = text::LayoutJob::default();
-    job.append("ALIAS FILTER", 0., TextFormat { font_id: font(25.), color, extra_letter_spacing: -0.6, ..Default::default() });
+    job.append("ALIAS FILTER", 0., TextFormat { font_id: font(size), color, extra_letter_spacing: -0.4, ..Default::default() });
     let g = ui.fonts(|f| f.layout_job(job));
+    let right = at.x + g.size().x;
     ui.painter().galley(at - vec2(0., g.size().y / 2.), g, color);
+    right
 }
 
-fn mark() -> Vec<Vec2> {
-    (0..=240)
+/// The SpaceKidLabs logo: the Lissajous mark and SPACEKID over LABS in Space Mono, as in the
+/// sister plugins. `at` is the mark's left edge, on the middle line. Returns where it ends.
+fn spacekidlabs(ui: &Ui, at: Pos2, s: f32, ink: Color32) -> f32 {
+    let p = |x: f32, y: f32| pos2(at.x + (x - 16.) * s, at.y + (y - 40.) * s);
+    let mark: Vec<Pos2> = (0..=240)
         .map(|i| {
-            let t = 2. * PI * i as f32 / 240.;
-            vec2(431. + 13. * (3. * t).cos(), 29. + 13. * (2. * t).sin())
+            let t = std::f32::consts::TAU * i as f32 / 240.;
+            p(40. + 24. * (3. * t).cos(), 40. + 24. * (2. * t).sin())
         })
-        .collect()
+        .collect();
+    ui.painter().add(Shape::line(mark, Stroke::new(1., ink)));
+    let mut right = at.x;
+    for (word, size, track, base) in [("SPACEKID", 32., 0.1, 41.92), ("LABS", 16., 1.15, 61.12)] {
+        let pitch = size * (0.612 + track);
+        for (i, c) in word.chars().enumerate() {
+            let g = ui.painter().layout_no_wrap(c.to_string(), FontId::new(size * s, FontFamily::Name("mono".into())), ink);
+            let baseline = g.rows.first().and_then(|r| r.glyphs.first()).map_or(0., |gl| gl.pos.y);
+            let pos = p(91.2 + pitch * i as f32, base) - vec2(0., baseline);
+            right = right.max(pos.x + g.size().x);
+            ui.painter().galley(pos, g, ink);
+        }
+    }
+    right
+}
+
+/// BYPASS: a pill like FLOOR's, red while bypassed.
+fn bypass(ui: &Ui, o: Pos2, setter: &ParamSetter, p: &AliasFilterParams) {
+    let on = p.bypass.value();
+    let r = Rect::from_min_size(o + vec2(BYPASS_X, BAR_Y), vec2(BYPASS_W, BAR_H));
+    let resp = ui.interact(r, Id::new("bypass"), Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    let fill = if on { RED } else if resp.hovered() { HOVER } else { GREY };
+    ui.painter().rect_filled(r, BAR_H / 2., fill);
+    ui.painter().text(r.center(), Align2::CENTER_CENTER, "BYPASS", font(11.), if on { PAPER } else { BLUE });
+    if resp.clicked() {
+        set(setter, &p.bypass, !on);
+    }
 }
 
 fn header(ui: &mut Ui, o: Pos2, setter: &ParamSetter, p: &AliasFilterParams, view: &mut View) {
-    title(ui, o + vec2(18., 31.), BLUE);
-    title(ui, o + vec2(16., 29.5), RED);
-    ui.painter().add(Shape::line(view.mark.iter().map(|v| o + *v).collect(), Stroke::new(1.3, DARK)));
+    let cy = BAR_Y + BAR_H / 2.;
+    title(ui, o + vec2(17.3, cy + 1.1), 17., BLUE);
+    let end = title(ui, o + vec2(16., cy), 17., RED);
+    // A hairline, then the logo in ink.
+    let rule = end + 10.;
+    ui.painter().line_segment([pos2(rule, o.y + cy - 9.), pos2(rule, o.y + cy + 9.)], Stroke::new(1., BLUE.gamma_multiply(0.45)));
+    spacekidlabs(ui, pos2(rule + 9., o.y + cy), 0.24, BLUE);
+    bypass(ui, o, setter, p);
 
     let name = p.preset.read().map(|n| n.clone()).unwrap_or_default();
     let clean = name.trim_end_matches('*').to_string();
     let dirty = view.loaded.as_ref().is_some_and(|q| differs(q, &presets::capture(p)));
     let shown = if dirty { format!("{clean} *") } else { clean.clone() };
 
-    let pill = Rect::from_min_size(o + vec2(200., 15.), vec2(206., 28.));
-    let mid = ui.interact(pill.shrink2(vec2(30., 0.)), Id::new("preset"), Sense::click());
-    ui.painter().rect_filled(pill, 14, if mid.hovered() { HOVER } else { GREY });
-    ui.painter().with_clip_rect(mid.rect).text(pill.center(), Align2::CENTER_CENTER, shown, font(13.), BLUE);
+    let pill = Rect::from_min_size(o + vec2(PRESET_X, BAR_Y), vec2(PRESET_W, BAR_H));
+    let mid = ui.interact(pill.shrink2(vec2(24., 0.)), Id::new("preset"), Sense::click());
+    ui.painter().rect_filled(pill, BAR_H / 2., if mid.hovered() { HOVER } else { GREY });
+    // The name with a small arrow after it: the menu opens here.
+    let g = ui.painter().layout_no_wrap(shown, font(12.), BLUE);
+    let room = mid.rect.width() - 14.;
+    let w = g.size().x.min(room);
+    let left = pill.center().x - (w + 12.) / 2.;
+    ui.painter().with_clip_rect(Rect::from_min_size(pos2(left, pill.top()), vec2(room, BAR_H))).galley(pos2(left, pill.center().y - g.size().y / 2.), g, BLUE);
+    let tip = pos2(left + w + 8., pill.center().y + 2.);
+    ui.painter().add(Shape::convex_polygon(vec![tip + vec2(-3.5, -4.), tip + vec2(3.5, -4.), tip], BLUE, Stroke::NONE));
     let names: Vec<String> = FACTORY.iter().map(|q| q.name.to_string()).chain(view.library.entries.iter().map(|e| e.name.clone())).collect();
     let idx = names.iter().position(|n| *n == clean);
     let mut hot = mid.hovered();
     for (left, sign) in [(true, "<"), (false, ">")] {
-        let side = Rect::from_min_size(if left { pill.min } else { pill.right_top() - vec2(30., 0.) }, vec2(30., 28.));
+        let side = Rect::from_min_size(if left { pill.min } else { pill.right_top() - vec2(24., 0.) }, vec2(24., BAR_H));
         let r = ui.interact(side, Id::new(("step", left)), Sense::click());
         hot |= r.hovered();
-        ui.painter().text(side.center(), Align2::CENTER_CENTER, sign, font(if r.hovered() { 17. } else { 14. }), RED);
+        ui.painter().text(side.center(), Align2::CENTER_CENTER, sign, font(if r.hovered() { 16. } else { 13. }), RED);
         if r.clicked() {
             let i = match (idx, left) {
                 (Some(i), true) => (i + names.len() - 1) % names.len(),
@@ -750,16 +813,17 @@ mod tests {
         assert!((to_hz(last(&e, "Ceiling")) / 500. - 1.).abs() < 0.02, "{e:?}");
         // Past the edge it stops at the ends.
         assert!((to_hz(last(&r.mouse(&[(x_of(2_400.), 120.), (300., 120.), (900., 120.)]), "Ceiling")) - MAX_CEILING).abs() < 5.);
-        for (x, name) in [(62., "Ceiling"), (172., "Reso"), (250., "Wide")] {
+        for (x, name) in [(62., "Ceiling"), (160., "Reso"), (222., "Wide"), (346., "Output")] {
             assert!(last(&r.mouse(&[(x, 240.), (x, 230.), (x, 200.)]), name) > 0., "{name}");
         }
-        assert!(last(&r.mouse(&[(328., 240.), (328., 250.), (328., 280.)]), "Mix") < 90.);
-        assert_eq!(last(&r.mouse(&[(409., 240.)]), "Floor"), 1.);
+        assert!(last(&r.mouse(&[(284., 240.), (284., 250.), (284., 280.)]), "Mix") < 90.);
+        assert_eq!(last(&r.mouse(&[(412., 240.)]), "Floor"), 1.);
+        assert_eq!(last(&r.mouse(&[(BYPASS_X + BYPASS_W / 2., BAR_Y + BAR_H / 2.)]), "Bypass"), 1.);
         // Next preset, then the menu and its first row under Save.
-        let e = r.mouse(&[(392., 29.)]);
+        let e = r.mouse(&[(PRESET_X + PRESET_W - 12., BAR_Y + BAR_H / 2.)]);
         assert!((last(&e, "Reso") - 60.).abs() < 0.01 && *r.p.preset.read().unwrap() == "Ringing Edge");
-        assert!(r.mouse(&[(303., 29.)]).is_empty() && matches!(r.view.popup, Popup::Menu));
-        r.mouse(&[(230., 68.)]);
+        assert!(r.mouse(&[(PRESET_X + PRESET_W / 2., BAR_Y + BAR_H / 2.)]).is_empty() && matches!(r.view.popup, Popup::Menu));
+        r.mouse(&[(PRESET_X + 30., BAR_Y + BAR_H + 25.)]);
         assert!(matches!(r.view.popup, Popup::Save(_)));
     }
 

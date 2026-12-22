@@ -1,6 +1,6 @@
 [package]
 name = "alias-filter"
-version = "0.0.1"
+version = "0.0.2"
 edition = "2021"
 license = "GPL-3.0-or-later"
 description = "ALIAS FILTER: a moving digital ceiling. Highs above it are not cut, they fold back down below it."

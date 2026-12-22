@@ -34,6 +34,9 @@ pub struct AliasFilterParams {
     /// How far the floor sits under the ceiling: it moves with it.
     #[id = "floor_dist"]
     pub floor_oct: FloatParam,
+    /// Level of the processed sound, in dB. Not in presets, so a preset change keeps the level.
+    #[id = "output"]
+    pub output: FloatParam,
     #[id = "bypass"]
     pub bypass: BoolParam,
     /// The preset last loaded or saved.
@@ -88,6 +91,10 @@ impl Default for AliasFilterParams {
                 .with_smoother(SmoothingStyle::Linear(20.))
                 .with_value_to_string(formatters::v2s_f32_rounded(2))
                 .with_unit(" oct"),
+            output: FloatParam::new("Output", 0., FloatRange::Linear { min: -24., max: 12. })
+                .with_smoother(SmoothingStyle::Linear(20.))
+                .with_value_to_string(Arc::new(|v| format!("{v:+.1} dB").replace("+0.0", "0.0").replace("-0.0", "0.0")))
+                .with_string_to_value(Arc::new(|s| s.trim().trim_end_matches("dB").trim().parse().ok())),
             bypass: BoolParam::new("Bypass", false).make_bypass(),
             preset: Arc::new(RwLock::new("Default".into())),
             editor_state: EguiState::from_size(editor::WIDTH as u32, editor::HEIGHT as u32),
@@ -150,7 +157,7 @@ impl AliasFilter {
     /// Whether a knob is still on its way to where it was put.
     fn moving(&self) -> bool {
         let p = &self.params;
-        [&p.ceiling, &p.reso, &p.wide, &p.mix, &p.floor_oct].iter().any(|p| p.smoothed.is_smoothing())
+        [&p.ceiling, &p.reso, &p.wide, &p.mix, &p.floor_oct, &p.output].iter().any(|p| p.smoothed.is_smoothing())
     }
     fn controls(&self) -> Controls {
         let p = &self.params;
@@ -213,10 +220,12 @@ impl Plugin for AliasFilter {
         // Knobs that stand still are read once per block.
         let mut moving = self.moving();
         let mut c = self.controls();
+        let mut gain = util::db_to_gain(self.params.output.smoothed.next());
         let mut first = true;
         for mut frame in buffer.iter_samples() {
             if moving && !first {
                 c = self.controls();
+                gain = util::db_to_gain(self.params.output.smoothed.next());
                 moving = self.moving();
             }
             first = false;
@@ -238,11 +247,12 @@ impl Plugin for AliasFilter {
             self.shared.input[w as usize % SCOPE].store((0.5 * (x[0] + x[1])).to_bits(), Relaxed);
             w += 1;
             let wet = self.engine.process(x, n, &c);
-            // Bypass fades over 20 ms to the dry sound, in time with the wet one.
+            // Output sets the processed sound's level; bypass fades over 20 ms to the dry sound, in
+            // time with the wet one, at its own level.
             self.bypassed += (bypass - self.bypassed).clamp(-self.fade, self.fade);
             let b = self.bypassed;
             for (i, s) in frame.iter_mut().enumerate().take(2) {
-                *s = wet[i] * (1. - b) + self.engine.dry(i.min(n - 1)) * b;
+                *s = wet[i] * gain * (1. - b) + self.engine.dry(i.min(n - 1)) * b;
             }
         }
         self.shared.written.store(w, Relaxed);
@@ -284,6 +294,9 @@ mod tests {
         assert_eq!((parse_hz("2.4k"), parse_hz("2400 Hz"), parse_hz("x")), (Some(2_400.), Some(2_400.), None));
         // Knobs open where the ear test and the mockup put them: static, Wide at zero.
         let p = AliasFilterParams::default();
-        assert_eq!((p.wide.value(), p.reso.value(), p.mix.value(), p.floor.value()), (0., 0., 100., false));
+        assert_eq!((p.wide.value(), p.reso.value(), p.mix.value(), p.floor.value(), p.output.value()), (0., 0., 100., false, 0.));
+        let o = |v: f32| p.output.normalized_value_to_string(p.output.preview_normalized(v), true);
+        assert_eq!((o(-24.), o(0.), o(3.5)), ("-24.0 dB".into(), "0.0 dB".into(), "+3.5 dB".to_string()));
+        assert_eq!(p.output.string_to_normalized_value("-6 dB").map(|v| p.output.preview_plain(v)), Some(-6.));
     }
 }
