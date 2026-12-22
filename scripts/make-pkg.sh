@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Builds a universal (Apple Silicon + Intel) macOS installer for ALIAS FILTER:
-#   target/pkg/ALIAS FILTER-<version>-universal.pkg
+#   target/pkg/ALIAS-FILTER-<version>-universal.pkg
 # It installs only the plugins:
 #   /Library/Audio/Plug-Ins/VST3/ALIAS FILTER.vst3
 #   /Library/Audio/Plug-Ins/CLAP/ALIAS FILTER.clap
@@ -27,7 +27,7 @@ VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
 OUT_DIR="target/pkg"
 STAGE="$OUT_DIR/stage"
 RES="$OUT_DIR/resources"
-PKG_NAME="ALIAS FILTER-$VERSION-universal.pkg"
+PKG_NAME="ALIAS-FILTER-$VERSION-universal.pkg"
 AU="ALIAS FILTER.component"
 
 MIN_MACOS="11.0"

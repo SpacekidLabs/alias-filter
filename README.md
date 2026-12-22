@@ -20,6 +20,9 @@ too, but leaves a layer of copies above the ceiling. This does not.
 - **Floor**: a second wall under the ceiling; lows bounce up off it. It keeps its distance (1 to 6
   octaves) while the ceiling moves. Drag the red line, or the number under the button.
 - **Mix**: dry and folded, in time with each other.
+- **Output**: −24 to +12 dB on the processed sound. Not saved in presets, so your level stays when you
+  change preset.
+- **BYPASS**: the dry sound, with a short fade. The window dims while it is on.
 
 On the screen, red stayed where it was, blue bounced, and pale shows where the bounced part came
 from. Drag up or right to turn a knob, Shift for fine, double-click to reset. Click the preset's name
