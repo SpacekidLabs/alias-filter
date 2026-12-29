@@ -18,3 +18,7 @@ Windows keyboard focus: the window takes focus only while a text field is being 
 # Still-window patch (ALIAS FILTER)
 
 `on_frame` keeps the shapes it last drew. When a new frame has the same shapes, size, zoom and background and no texture changes, it is not tessellated or painted again, so a window where nothing moves costs almost no GPU time. It is still painted twice a second, in case the host opened the window unmapped or lost its contents.
+
+# Pace patch
+
+The window is no longer worked out and drawn on every tick of its timer (66 times a second). `src/pace.rs` decides: at once after the mouse, a key, a drop or a resize; as fast as the editor asks while the picture changes; about ten times a second once nothing has moved for 0.4 s. A picture that didn't change goes to the GPU only twice a second. The vendored nih_plug_egui no longer asks for a redraw on every tick. Tests: `cargo test -p egui-baseview`.
