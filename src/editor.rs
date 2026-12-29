@@ -377,6 +377,11 @@ fn screen(ui: &mut Ui, o: Pos2, setter: &ParamSetter, p: &AliasFilterParams, sha
     }
     painter.line_segment([pos2(x0, base), pos2(x0 + span, base)], Stroke::new(1.5, BLUE));
 
+    // Before the ceiling's number and the L and R, so it goes behind them when the two lines are close.
+    if c.floor {
+        painter.line_segment([pos2(fx, r.top() + 12.), pos2(fx, base)], Stroke::new(3., RED));
+    }
+
     let split = shared.stereo.load(Relaxed) && c.wide > 0.004;
     if split {
         for (side, name) in ["L", "R"].into_iter().enumerate() {
@@ -392,9 +397,6 @@ fn screen(ui: &mut Ui, o: Pos2, setter: &ParamSetter, p: &AliasFilterParams, sha
         let tag = Rect::from_center_size(pos2(cx.clamp(r.left() + 40., r.right() - 40.), r.top() + 17.), vec2(68., 20.));
         painter.rect_filled(tag, 10, BLUE);
         painter.text(tag.center(), Align2::CENTER_CENTER, hz(c.ceiling), font(11.), PAPER);
-    }
-    if c.floor {
-        painter.line_segment([pos2(fx, r.top() + 12.), pos2(fx, base)], Stroke::new(3., RED));
     }
 
     // Drag the ceiling anywhere, or the floor when it is the nearer line.
@@ -726,6 +728,7 @@ fn resize_corner(ctx: &Context, state: &EguiState) {
 /// Clicks and drags the window with a made-up mouse, and checks what the host is told.
 #[cfg(test)]
 mod tests {
+    use nih_plug_egui::egui;
     use super::*;
     use nih_plug::prelude::{GuiContext, ParamPtr, PluginApi, PluginState};
     use std::sync::Mutex;
@@ -761,12 +764,13 @@ mod tests {
         shared: Shared,
         view: View,
         t: f64,
+        drawn: Vec<egui::epaint::ClippedShape>,
     }
     impl Rig {
         fn new(p: AliasFilterParams) -> Self {
             let mut view = View::new(Library::at(std::env::temp_dir().join("alias-filter-no-presets")));
             view.loaded = Some(presets::capture(&p));
-            let mut r = Self { ctx: Context::default(), host: Host::default(), p, shared: Shared::default(), view, t: 0. };
+            let mut r = Self { ctx: Context::default(), host: Host::default(), p, shared: Shared::default(), view, t: 0., drawn: vec![] };
             style(&r.ctx);
             r.frame(vec![]);
             r.frame(vec![]);
@@ -776,7 +780,8 @@ mod tests {
             self.t += 0.4;
             let input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(LAYOUT_W, LAYOUT_H))), time: Some(self.t), events, ..Default::default() };
             let (host, p, shared, view) = (&self.host, &self.p, &self.shared, &mut self.view);
-            let _ = self.ctx.run(input, |ctx| window_contents(ctx, &ParamSetter::new(host), p, shared, view));
+            let out = self.ctx.run(input, |ctx| window_contents(ctx, &ParamSetter::new(host), p, shared, view));
+            self.drawn = out.shapes;
         }
         /// Presses at the first point, moves through the rest, lets go; returns the edits.
         fn mouse(&mut self, pts: &[(f32, f32)]) -> Vec<(char, String, f32)> {
@@ -836,6 +841,33 @@ mod tests {
         assert!((last(&e, "Floor Distance") - 3.).abs() < 0.05, "{e:?}");
         // It never comes closer than an octave.
         assert_eq!(last(&r.mouse(&[(x_of(600.), 120.), (x_of(900.), 120.), (x_of(2_300.), 120.)]), "Floor Distance"), 1.);
+    }
+
+    #[test]
+    fn the_floor_line_goes_behind_the_number_and_the_letters() {
+        // The ceiling at the top and the floor as near as it gets: its line runs through "20.0 kHz", and with Wide through the L.
+        for wide in [0., 100.] {
+            let mut p = AliasFilterParams::default();
+            p.floor = BoolParam::new("Floor", true);
+            p.floor_oct = FloatParam::new("Floor Distance", 1., FloatRange::Linear { min: 1., max: 6. });
+            p.ceiling = FloatParam::new("Ceiling", to_oct(MAX_CEILING), FloatRange::Linear { min: to_oct(MIN_CEILING), max: to_oct(MAX_CEILING) });
+            p.wide = FloatParam::new("Wide", wide, FloatRange::Linear { min: 0., max: 100. });
+            let mut r = Rig::new(p);
+            r.shared.stereo.store(true, Relaxed);
+            r.frame(vec![]);
+            let at = |f: &dyn Fn(&egui::Shape) -> bool| r.drawn.iter().position(|s| f(&s.shape)).expect("not drawn");
+            let line = at(&|s| matches!(s, egui::Shape::LineSegment { stroke, .. } if stroke.color == RED && stroke.width == 3.));
+            let words = if wide > 0. { vec!["L", "R"] } else { vec!["20.0 kHz"] };
+            for w in words {
+                assert!(line < at(&|s| matches!(s, egui::Shape::Text(t) if t.galley.text() == w)), "the line is over {w}");
+            }
+            if wide == 0. {
+                let tag = at(&|s| matches!(s, egui::Shape::Rect(q) if q.fill == BLUE && q.rect.size() == vec2(68., 20.)));
+                assert!(line < tag, "the line is over the label");
+                let (egui::Shape::LineSegment { points, .. }, egui::Shape::Rect(q)) = (&r.drawn[line].shape, &r.drawn[tag].shape) else { panic!() };
+                assert!(q.rect.x_range().contains(points[0].x), "they don't meet, so this tests nothing");
+            }
+        }
     }
 
     #[test]
