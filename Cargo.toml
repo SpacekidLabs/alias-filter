@@ -45,6 +45,8 @@ egui-baseview = { path = "vendor/egui-baseview" }
 # GENDY's patch: lets the editor ask for a window size itself (see vendor/nih_plug_egui/GENDY-PATCH.md).
 [patch."https://github.com/robbert-vdh/nih-plug.git"]
 nih_plug_egui = { path = "vendor/nih_plug_egui" }
+# Removing the plugin with a background task still queued could crash the host (see vendor/nih_plug/PATCH.md).
+nih_plug = { path = "vendor/nih_plug" }
 
 # The AU said "no" after resizing its window (see vendor/clap-wrapper/PATCH.md).
 [patch.crates-io]
