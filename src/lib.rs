@@ -13,6 +13,7 @@ use std::sync::{
 pub mod ceiling;
 pub mod dsp;
 mod editor;
+mod folders;
 pub mod presets;
 mod update_check;
 

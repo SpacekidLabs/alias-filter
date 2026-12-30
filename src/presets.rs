@@ -3,10 +3,11 @@
 
 use crate::ceiling::Controls;
 use crate::{to_hz, to_oct, AliasFilterParams};
+use crate::folders::{self, env_path};
 use nih_plug::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Preset {
@@ -107,53 +108,80 @@ pub struct Entry {
 
 /// `~/Library/Audio/Presets/SpaceKidLabs/ALIAS FILTER` on macOS,
 /// `%APPDATA%\Audio\Presets\SpaceKidLabs\ALIAS FILTER` on Windows,
-/// `~/.local/share/SpaceKidLabs/ALIAS FILTER/Presets` elsewhere.
-fn user_folder() -> Option<PathBuf> {
-    let var = |name| std::env::var_os(name).map(PathBuf::from).filter(|p| p.is_absolute());
+/// `~/.local/share/SpaceKidLabs/ALIAS FILTER/Presets` elsewhere. Saved in the first, read from all (see `folders`).
+fn user_folders() -> Vec<PathBuf> {
     if cfg!(target_os = "macos") {
-        var("HOME").map(|h| h.join("Library/Audio/Presets/SpaceKidLabs/ALIAS FILTER"))
+        env_path("HOME").map_or(Vec::new(), |h| folders::mac(&h, "Library/Audio/Presets/SpaceKidLabs/ALIAS FILTER"))
     } else if cfg!(target_os = "windows") {
-        var("APPDATA")
-            .or_else(|| var("USERPROFILE").map(|u| u.join("AppData").join("Roaming")))
+        env_path("APPDATA")
+            .or_else(|| env_path("USERPROFILE").map(|u| u.join("AppData").join("Roaming")))
             .map(|a| a.join("Audio").join("Presets").join("SpaceKidLabs").join("ALIAS FILTER"))
+            .into_iter()
+            .collect()
     } else {
-        var("XDG_DATA_HOME").or_else(|| var("HOME").map(|h| h.join(".local/share"))).map(|d| d.join("SpaceKidLabs/ALIAS FILTER/Presets"))
+        folders::linux("SpaceKidLabs/ALIAS FILTER/Presets")
     }
 }
 
 /// The user's own presets.
 pub struct Library {
-    dir: Option<PathBuf>,
+    /// Saves go in the first; the others are only read.
+    dirs: Vec<PathBuf>,
     pub entries: Vec<Entry>,
 }
 
 impl Library {
     pub fn user() -> Self {
-        Self::at_dir(user_folder())
+        Self::at_dirs(user_folders())
     }
 
     pub fn at(dir: impl Into<PathBuf>) -> Self {
-        Self::at_dir(Some(dir.into()))
+        Self::at_dirs(vec![dir.into()])
     }
 
-    fn at_dir(dir: Option<PathBuf>) -> Self {
-        let mut l = Self { dir, entries: Vec::new() };
+    fn at_dirs(dirs: Vec<PathBuf>) -> Self {
+        let mut l = Self { dirs, entries: Vec::new() };
         l.refresh();
         l
     }
 
     pub fn refresh(&mut self) {
         self.entries.clear();
-        let Some(files) = self.dir.as_ref().and_then(|d| fs::read_dir(d).ok()) else {
-            return;
-        };
-        for path in files.flatten().map(|f| f.path()) {
-            let ok = path.extension().is_some_and(|e| e == EXTENSION) && fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() <= MAX_FILE);
-            if let Some((name, preset)) = ok.then(|| fs::read_to_string(&path).ok().and_then(|t| from_json(&t))).flatten() {
-                self.entries.push(Entry { name, path, preset });
+        for dir in &self.dirs {
+            let Ok(files) = fs::read_dir(dir) else { continue };
+            let newer = self.entries.len();
+            for path in files.flatten().map(|f| f.path()) {
+                let ok = path.extension().is_some_and(|e| e == EXTENSION) && fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() <= MAX_FILE);
+                if let Some((name, preset)) = ok.then(|| fs::read_to_string(&path).ok().and_then(|t| from_json(&t))).flatten() {
+                    if !self.entries[..newer].iter().any(|e| e.name == name) {
+                        self.entries.push(Entry { name, path, preset });
+                    }
+                }
             }
         }
         self.entries.sort_by_key(|e| e.name.to_lowercase());
+    }
+
+    /// The file for this name: the one it has, or the first free one. Different names can ask for the
+    /// same file ("a?b" and "a_b"); the second one gets a number, so neither is lost.
+    fn path_for(&self, dir: &Path, name: &str, file: &str) -> PathBuf {
+        if let Some(e) = self.entries.iter().find(|e| e.name == name && e.path.parent() == Some(dir)) {
+            return e.path.clone();
+        }
+        let lower = |p: &Path| p.to_string_lossy().to_lowercase();
+        let mut n = 1;
+        loop {
+            let path = dir.join(if n == 1 { format!("{file}.{EXTENSION}") } else { format!("{file} {n}.{EXTENSION}") });
+            if !path.exists() {
+                return path;
+            }
+            // Only the case differs: on most Macs and on Windows that is the same file.
+            let same = |e: &&Entry| lower(&e.path) == lower(&path) && e.name.to_lowercase() == name.to_lowercase();
+            if let Some(e) = self.entries.iter().find(same) {
+                return e.path.clone();
+            }
+            n += 1;
+        }
     }
 
     /// Saves (replacing one of the same name); returns its index.
@@ -163,10 +191,13 @@ impl Library {
             return None;
         }
         let file: String = name.chars().map(|c| if c.is_alphanumeric() || c == ' ' || c == '-' { c } else { '_' }).collect();
-        let dir = self.dir.clone()?;
-        fs::create_dir_all(&dir).ok()?;
-        let path = dir.join(format!("{}.{EXTENSION}", file.trim()));
-        fs::write(&path, to_json(&name, p)).ok()?;
+        let mut file = file.trim().to_owned();
+        if cfg!(windows) && folders::windows_reserved(&file) {
+            file.insert(0, '_');
+        }
+        self.refresh();
+        let path = self.path_for(self.dirs.first()?, &name, &file);
+        folders::write_whole(&path, &to_json(&name, p)).ok()?;
         self.refresh();
         self.entries.iter().position(|e| e.path == path)
     }
@@ -214,5 +245,42 @@ mod tests {
     fn junk_files_are_ignored() {
         assert!(from_json("{}").is_none());
         assert!(from_json(r#"{"format":"phaser-preset","version":1,"name":"x"}"#).is_none());
+    }
+
+    /// fax#17: "a?b" and "a_b" are the same file name.
+    #[test]
+    fn names_that_share_a_file_name_are_both_kept() {
+        let dir = std::env::temp_dir().join(format!("skl-clash-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut l = Library::at(&dir);
+        let names = |l: &Library| l.entries.iter().map(|e| e.name.clone()).collect::<Vec<_>>();
+        for name in ["a_b", "a?b", "a*b"] {
+            let i = l.save(name, &FACTORY[0]).unwrap();
+            assert_eq!(l.entries[i].name, name);
+        }
+        assert_eq!(l.entries.len(), 3, "{:?}", names(&l));
+        // The same name again replaces its own, and nothing else.
+        for name in ["a?b", "a_b", "a*b"] {
+            let i = l.save(name, &FACTORY[1]).unwrap();
+            let (e, wanted) = (&l.entries[i], FACTORY[1].clone());
+            assert_eq!((e.name.as_str(), &e.preset), (name, &Preset { name: e.preset.name.clone(), ..wanted }));
+        }
+        assert_eq!(l.entries.len(), 3, "{:?}", names(&l));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Saved from inside a sandbox by an older version.
+    #[test]
+    fn presets_in_an_old_folder_still_show() {
+        let dir = std::env::temp_dir().join(format!("skl-old-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let (new, old) = (dir.join("new"), dir.join("old"));
+        Library::at(&old).save("Before", &FACTORY[0]).unwrap();
+        Library::at(&old).save("Both", &FACTORY[0]).unwrap();
+        let mut l = Library::at_dirs(vec![new.clone(), old.clone()]);
+        l.save("Both", &FACTORY[1]).unwrap();
+        let found: Vec<_> = l.entries.iter().map(|e| (e.name.as_str(), e.path.parent().unwrap())).collect();
+        assert_eq!(found, [("Before", old.as_path()), ("Both", new.as_path())]);
+        fs::remove_dir_all(&dir).unwrap();
     }
 }
