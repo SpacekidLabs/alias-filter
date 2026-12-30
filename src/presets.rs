@@ -263,7 +263,7 @@ mod tests {
         for name in ["a?b", "a_b", "a*b"] {
             let i = l.save(name, &FACTORY[1]).unwrap();
             let (e, wanted) = (&l.entries[i], FACTORY[1].clone());
-            assert_eq!((e.name.as_str(), &e.preset), (name, &Preset { name: e.preset.name.clone(), ..wanted }));
+            assert_eq!((e.name.as_str(), &e.preset), (name, &Preset { name: e.preset.name, ..wanted }));
         }
         assert_eq!(l.entries.len(), 3, "{:?}", names(&l));
         fs::remove_dir_all(&dir).unwrap();
